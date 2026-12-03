@@ -21,6 +21,8 @@ final class AppModel {
     var selectedTripID: UUID?
     var isShowingSettings = false
     var isShowingNewTrip = false
+    /// Handed to the next New Trip sheet (e.g. from the nonstop explorer).
+    var newTripPrefill: TripPrefill?
     /// Trips hidden while their Undo toast is showing (spec §5.1: undo instead of confirm).
     private(set) var pendingDeletion: PendingDeletion?
     @ObservationIgnored private var deletionTask: Task<Void, Never>?

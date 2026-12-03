@@ -82,6 +82,16 @@ public enum ReferencePack {
         return Dictionary(file.airports.map { ($0.iata, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
+    private struct NonstopFile: Decodable {
+        var header: ReferenceHeader
+        var origins: [NonstopRouteTable.Origin]
+    }
+
+    public static func nonstopRoutes() throws -> (header: ReferenceHeader, table: NonstopRouteTable) {
+        let file = try load(NonstopFile.self, named: "nonstop-routes")
+        return (file.header, NonstopRouteTable(origins: file.origins))
+    }
+
     private struct TrustedTravelerFile: Decodable {
         var header: ReferenceHeader
         var programs: [TrustedTravelerRule]

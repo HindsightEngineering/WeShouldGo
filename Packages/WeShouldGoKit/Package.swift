@@ -26,5 +26,6 @@ let package = Package(
         .testTarget(name: "WeShouldGoReferenceTests", dependencies: ["WeShouldGoReference"]),
         .testTarget(name: "WeShouldGoMapsTests", dependencies: ["WeShouldGoMaps"]),
         .testTarget(name: "WeShouldGoSyncTests", dependencies: ["WeShouldGoSync", "WeShouldGoDomain"]),
+        .testTarget(name: "WeShouldGoAITests", dependencies: ["WeShouldGoAI", "WeShouldGoDomain"]),
     ]
 )

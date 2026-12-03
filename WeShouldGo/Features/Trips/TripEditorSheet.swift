@@ -1,10 +1,18 @@
+import MapKit
 import PhotosUI
 import SwiftData
 import SwiftUI
+import WeShouldGoAI
 import WeShouldGoDomain
+import WeShouldGoMaps
+
+/// Fields the description bar can fill in — used to mark suggestions (spec: suggested ≠ user-entered).
+enum DraftField: Hashable {
+    case title, destination, dates, timeZone, travelers, tags, mode, driveTimes, airports
+}
 
 /// Value copy of the editable trip fields, so Cancel never touches the store.
-private struct TripDraft {
+struct TripDraft {
     var title = ""
     var destinationName = ""
     var destinationLatitude: Double?
@@ -21,6 +29,17 @@ private struct TripDraft {
     var showNapBlocks = true
     var coverImageData: Data?
     var coverThumbnailData: Data?
+
+    // Getting there (new trips)
+    var mode: TravelMode?
+    var addDriveFromHome = true
+    var addDriveHome = true
+    var driveDepartMinutes = 9 * 60
+    var driveReturnMinutes = 10 * 60
+    var departureAirports: [String] = []
+
+    /// Fields filled by suggestion rather than typed or spoken by the user.
+    var suggested: Set<DraftField> = []
 
     init() {}
 
@@ -62,6 +81,16 @@ private struct TripDraft {
     }
 }
 
+/// Prefill handed to the New Trip sheet (from the nonstop explorer).
+struct TripPrefill {
+    var destination: String
+    var latitude: Double
+    var longitude: Double
+    var timeZoneID: String
+    var window: ClosedRange<LocalDate>?
+    var departureAirports: [String]
+}
+
 /// Create (trip == nil) or edit a trip's basics.
 struct TripEditorSheet: View {
     let trip: Trip?
@@ -72,21 +101,33 @@ struct TripEditorSheet: View {
     @State private var draft = TripDraft()
     @State private var didLoad = false
     @State private var photoItem: PhotosPickerItem?
+    @State private var description = ""
+    @State private var isParsing = false
+    @State private var driveEstimate: DriveEstimate?
+    @State private var isShowingNonstop = false
+
+    private var isNew: Bool { trip == nil }
+    private var home: HouseholdSettings { app.repository.householdSettings() }
 
     var body: some View {
         NavigationStack {
             Form {
+                if isNew {
+                    DescribeTripBar(text: $description, isParsing: isParsing) { Task { await describe() } }
+                }
+
                 Section {
-                    TextField("Trip name", text: $draft.title)
-                        .font(.title3)
                     HStack {
-                        TextField("Destination", text: $draft.destinationName)
+                        TextField("Trip name", text: tracked(\.title, .title))
+                            .font(.title3)
+                        SuggestedBadge(isShown: draft.suggested.contains(.title))
+                    }
+                    HStack {
+                        TextField("Destination", text: tracked(\.destinationName, .destination))
                             .textContentType(.addressCity)
+                        SuggestedBadge(isShown: draft.suggested.contains(.destination))
                         PlaceSearchButton(title: "Find", initialQuery: draft.destinationName) { result in
-                            draft.destinationName = result.name
-                            draft.destinationLatitude = result.latitude
-                            draft.destinationLongitude = result.longitude
-                            if let zone = result.timeZoneID { draft.timeZoneID = zone }
+                            setDestination(result, suggested: false)
                         }
                         .labelStyle(.iconOnly)
                     }
@@ -97,20 +138,34 @@ struct TripEditorSheet: View {
                     }
                 }
 
-                Section("When") {
-                    Toggle("Set dates", isOn: $draft.hasDates.animation())
+                Section {
+                    Toggle(isOn: Binding(get: { draft.hasDates }, set: { draft.hasDates = $0; draft.suggested.remove(.dates) }).animation()) {
+                        HStack {
+                            Text("Set dates")
+                            SuggestedBadge(isShown: draft.suggested.contains(.dates))
+                        }
+                    }
                     if draft.hasDates {
                         DatePicker("Start", selection: floating(\.start), displayedComponents: .date)
                         DatePicker("End", selection: floating(\.end), in: draft.start.floatingDate..., displayedComponents: .date)
+                        Toggle("Dates are tentative", isOn: $draft.datesAreTentative)
                         if app.calendarOverlay.hasAccess {
                             BusyDayStrip(start: draft.start, end: max(draft.start, draft.end), overlay: app.calendarOverlay)
                         }
-                        Toggle("Dates are tentative", isOn: $draft.datesAreTentative)
                     }
                     TextField("Target window (e.g. Presidents Day weekend 2027)", text: $draft.targetWindow)
-                    TimeZonePicker(title: "Trip time zone", identifier: $draft.timeZoneID)
+                    HStack {
+                        TimeZonePicker(title: "Trip time zone", identifier: tracked(\.timeZoneID, .timeZone))
+                        SuggestedBadge(isShown: draft.suggested.contains(.timeZone))
+                    }
+                } header: {
+                    Text("When")
                 }
                 .environment(\.timeZone, .gmt)
+
+                if isNew {
+                    gettingThereSection
+                }
 
                 Section {
                     if travelers.isEmpty {
@@ -121,6 +176,7 @@ struct TripEditorSheet: View {
                         Toggle(isOn: Binding(
                             get: { draft.travelerIDs.contains(traveler.id) },
                             set: { isOn in
+                                draft.suggested.remove(.travelers)
                                 if isOn {
                                     draft.travelerIDs.append(traveler.id)
                                 } else {
@@ -135,12 +191,18 @@ struct TripEditorSheet: View {
                         }
                     }
                 } header: {
-                    Text("Who's going")
+                    HStack {
+                        Text("Who's going")
+                        SuggestedBadge(isShown: draft.suggested.contains(.travelers))
+                    }
                 }
 
                 Section("Details") {
-                    TextField("Tags (snow, beach, hiking…)", text: $draft.tagsText)
-                        .autocorrectionDisabled()
+                    HStack {
+                        TextField("Tags (snow, beach, hiking…)", text: tracked(\.tagsText, .tags))
+                            .autocorrectionDisabled()
+                        SuggestedBadge(isShown: draft.suggested.contains(.tags))
+                    }
                     Toggle("Show nap & bedtime blocks", isOn: $draft.showNapBlocks)
                     // PhotosPicker's label closure is nonisolated: capture values first.
                     let hasCover = draft.coverImageData != nil
@@ -161,13 +223,13 @@ struct TripEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
-            .navigationTitle(trip == nil ? "New Trip" : "Edit Trip")
+            .navigationTitle(isNew ? "New Trip" : "Edit Trip")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(trip == nil ? "Create" : "Done", action: save)
+                    Button(isNew ? "Create" : "Done", action: save)
                         .disabled(draft.title.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
@@ -175,14 +237,264 @@ struct TripEditorSheet: View {
             .onChange(of: photoItem) { _, item in
                 Task { await loadPhoto(item) }
             }
+            .task(id: driveKey) { await estimateDrive() }
+            .sheet(isPresented: $isShowingNonstop) {
+                NonstopExplorerView(
+                    initialOrigins: Set(draft.departureAirports),
+                    initialWindow: draft.hasDates ? draft.start...max(draft.start, draft.end) : nil
+                ) { destination, window in
+                    applyNonstop(destination, window: window)
+                }
+            }
         }
+    }
+
+    // MARK: Getting there
+
+    @ViewBuilder
+    private var gettingThereSection: some View {
+        Section {
+            Picker(selection: Binding(get: { draft.mode }, set: { draft.mode = $0; draft.suggested.remove(.mode) })) {
+                Text("Not sure yet").tag(TravelMode?.none)
+                Label("Drive", systemImage: "car.fill").tag(TravelMode?.some(.drive))
+                Label("Fly", systemImage: "airplane").tag(TravelMode?.some(.fly))
+            } label: {
+                HStack {
+                    Text("Travel by")
+                    SuggestedBadge(isShown: draft.suggested.contains(.mode))
+                }
+            }
+
+            if draft.mode == .drive {
+                Toggle("Drive from home", isOn: $draft.addDriveFromHome)
+                if draft.addDriveFromHome {
+                    if home.homeLatitude == nil {
+                        Text("Add your home address in Settings so the drive can start from home.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    HStack {
+                        OptionalClockPicker(title: "Leave home", minutes: Binding(
+                            get: { draft.driveDepartMinutes },
+                            set: { draft.driveDepartMinutes = $0 ?? 9 * 60; draft.suggested.remove(.driveTimes) }
+                        ))
+                        SuggestedBadge(isShown: draft.suggested.contains(.driveTimes))
+                    }
+                    if let estimate = driveEstimate {
+                        LabeledContent("Drive time", value: "≈ \(Fmt.duration(estimate.durationSeconds)) · \(Fmt.distance(estimate.distanceMeters))")
+                    } else if draft.destinationLatitude != nil, home.homeLatitude != nil {
+                        LabeledContent("Drive time") { ProgressView() }
+                    }
+                    Toggle("Drive home at the end", isOn: $draft.addDriveHome)
+                    if draft.addDriveHome {
+                        OptionalClockPicker(title: "Leave for home", minutes: Binding(
+                            get: { draft.driveReturnMinutes },
+                            set: { draft.driveReturnMinutes = $0 ?? 10 * 60; draft.suggested.remove(.driveTimes) }
+                        ))
+                    }
+                }
+            } else if draft.mode == .fly {
+                HStack {
+                    TextField("From airports (e.g. SAN, LAX)", text: Binding(
+                        get: { draft.departureAirports.joined(separator: ", ") },
+                        set: {
+                            draft.departureAirports = $0.uppercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                            draft.suggested.remove(.airports)
+                        }
+                    ))
+                    .autocorrectionDisabled()
+                    SuggestedBadge(isShown: draft.suggested.contains(.airports))
+                }
+            }
+            Button("Where can we fly nonstop?", systemImage: "airplane.departure") { isShowingNonstop = true }
+        } header: {
+            Text("Getting there")
+        } footer: {
+            if draft.mode == .drive, draft.addDriveFromHome {
+                Text("Adds a drive from home on the first day\(draft.addDriveHome ? " and back on the last" : ""). Drive times come from Apple Maps.")
+            }
+        }
+    }
+
+    private var driveKey: String {
+        "\(draft.mode?.rawValue ?? "")-\(draft.destinationLatitude ?? 0)-\(draft.destinationLongitude ?? 0)"
+    }
+
+    private func estimateDrive() async {
+        driveEstimate = nil
+        guard draft.mode == .drive, let lat = draft.destinationLatitude, let lon = draft.destinationLongitude,
+              let homeLat = home.homeLatitude, let homeLon = home.homeLongitude else { return }
+        driveEstimate = try? await DriveTimeService.eta(
+            from: Coordinate(latitude: homeLat, longitude: homeLon), to: Coordinate(latitude: lat, longitude: lon)
+        )
+    }
+
+    // MARK: Describe your trip
+
+    /// Parses the description, fills stated fields as entered, and suggests the rest.
+    private func describe() async {
+        let text = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        isParsing = true
+        defer { isParsing = false }
+        let today = LocalDate.today()
+        let parsed = await TripDescriptionParser.parse(
+            text, today: today, travelerNames: travelers.map(\.name), airportCodes: Set(ReferenceData.airports.keys)
+        )
+        var suggested = Set<DraftField>()
+
+        // Stated by the user.
+        if let destination = parsed.destination { draft.destinationName = destination }
+        if let start = parsed.start {
+            draft.hasDates = true
+            draft.start = start
+            draft.end = parsed.end ?? start.adding(days: parsed.nights ?? 2)
+        }
+        if let window = parsed.targetWindow { draft.targetWindow = window }
+        if !parsed.travelerNames.isEmpty {
+            let names = Set(parsed.travelerNames.map { $0.lowercased() })
+            draft.travelerIDs = travelers.filter { names.contains($0.name.lowercased()) }.map(\.id)
+        }
+        if let mode = parsed.mode { draft.mode = mode }
+        if !parsed.departureAirports.isEmpty { draft.departureAirports = parsed.departureAirports }
+        if !parsed.tags.isEmpty { draft.tagsText = parsed.tags.joined(separator: ", ") }
+        if let title = parsed.title { draft.title = title }
+
+        // Resolve the destination with Maps: coordinates and time zone are suggestions.
+        if !draft.destinationName.isEmpty, let result = await firstPlace(draft.destinationName) {
+            setDestination(result, suggested: true)
+            suggested.insert(.timeZone)
+        }
+
+        // Suggestions for anything not described.
+        if parsed.title == nil {
+            draft.title = suggestedTitle(parsed)
+            suggested.insert(.title)
+        }
+        if parsed.start == nil {
+            // Next weekend at least three weeks out, matching the nights if given.
+            let friday = TripDescriptionParser.nextFriday(onOrAfter: today.adding(days: 21), calendar: Calendar(identifier: .gregorian))
+            draft.hasDates = true
+            draft.start = friday
+            draft.end = friday.adding(days: parsed.nights ?? 2)
+            draft.datesAreTentative = true
+            suggested.insert(.dates)
+        }
+        if parsed.travelerNames.isEmpty {
+            draft.travelerIDs = travelers.map(\.id)
+            suggested.insert(.travelers)
+        }
+        if parsed.mode == nil {
+            draft.mode = suggestedMode()
+            if draft.mode != nil { suggested.insert(.mode) }
+        }
+        if draft.mode == .fly, parsed.departureAirports.isEmpty {
+            draft.departureAirports = home.homeAirports
+            if !draft.departureAirports.isEmpty { suggested.insert(.airports) }
+        }
+        if draft.mode == .drive { suggested.insert(.driveTimes) }
+        if parsed.tags.isEmpty, let tags = suggestedTags() {
+            draft.tagsText = tags
+            suggested.insert(.tags)
+        }
+        draft.status = parsed.start == nil ? .idea : .planning
+        draft.suggested = suggested
+    }
+
+    private func suggestedTitle(_ parsed: TripDescription) -> String {
+        let place = draft.destinationName.split(separator: ",").first.map(String.init) ?? String(localized: "New")
+        let kind = parsed.tags.first.map { " \($0)" } ?? ""
+        if parsed.nights.map({ $0 <= 3 }) ?? true, draft.hasDates || parsed.start == nil {
+            return String(localized: "\(place)\(kind) weekend")
+        }
+        return String(localized: "\(place)\(kind) trip")
+    }
+
+    /// Drive when the destination is within ~6 hours (about 500 km straight-line) of home.
+    private func suggestedMode() -> TravelMode? {
+        guard let lat = draft.destinationLatitude, let lon = draft.destinationLongitude,
+              let homeLat = home.homeLatitude, let homeLon = home.homeLongitude else { return nil }
+        let meters = CLLocation(latitude: lat, longitude: lon).distance(from: CLLocation(latitude: homeLat, longitude: homeLon))
+        return meters < 500_000 ? .drive : .fly
+    }
+
+    private func suggestedTags() -> String? {
+        let name = draft.destinationName.lowercased()
+        var tags: [String] = []
+        if ["beach", "maui", "hawaii", "cancun", "cabo"].contains(where: name.contains) { tags.append("beach") }
+        if ["mammoth", "big bear", "tahoe", "ski"].contains(where: name.contains) { tags.append("snow") }
+        if ["national park", "yosemite", "zion", "sequoia", "joshua tree"].contains(where: name.contains) { tags.append("hiking") }
+        if let lat = draft.destinationLatitude, let lon = draft.destinationLongitude,
+           let airport = NonstopFinder.nearestAirport(latitude: lat, longitude: lon, airports: ReferenceData.airports, withinMeters: 200_000),
+           airport.country != "US" {
+            tags.append("international")
+        }
+        return tags.isEmpty ? nil : tags.joined(separator: ", ")
+    }
+
+    private func firstPlace(_ query: String) async -> PlaceSearchResult? {
+        let request = MKLocalSearch.Request()
+        request.naturalLanguageQuery = query
+        guard let item = try? await MKLocalSearch(request: request).start().mapItems.first else { return nil }
+        return PlaceSearchResult(item)
+    }
+
+    private func setDestination(_ result: PlaceSearchResult, suggested: Bool) {
+        if !suggested || draft.destinationName.isEmpty { draft.destinationName = result.name }
+        draft.destinationLatitude = result.latitude
+        draft.destinationLongitude = result.longitude
+        if let zone = result.timeZoneID { draft.timeZoneID = zone }
+        if !suggested {
+            draft.suggested.remove(.destination)
+            draft.suggested.remove(.timeZone)
+        }
+    }
+
+    private func applyNonstop(_ destination: NonstopDestination, window: ClosedRange<LocalDate>) {
+        draft.destinationName = destination.airport.city
+        draft.destinationLatitude = destination.airport.latitude
+        draft.destinationLongitude = destination.airport.longitude
+        draft.timeZoneID = destination.airport.timeZoneID
+        draft.mode = .fly
+        draft.departureAirports = destination.origins
+        if !draft.hasDates {
+            draft.hasDates = true
+            draft.start = window.lowerBound
+            draft.end = window.upperBound
+            draft.datesAreTentative = true
+            draft.suggested.insert(.dates)
+        }
+        if draft.title.isEmpty {
+            draft.title = String(localized: "\(destination.airport.city) trip")
+            draft.suggested.insert(.title)
+        }
+        draft.suggested.subtract([.destination, .mode, .airports, .timeZone])
+    }
+
+    // MARK: Helpers
+
+    /// A binding that clears the field's "Suggested" mark as soon as the user edits it.
+    private func tracked(_ keyPath: WritableKeyPath<TripDraft, String>, _ field: DraftField) -> Binding<String> {
+        let value = $draft[dynamicMember: keyPath]
+        let marks = $draft.suggested
+        return Binding(
+            get: { value.wrappedValue },
+            set: { newValue in
+                if newValue != value.wrappedValue { marks.wrappedValue.remove(field) }
+                value.wrappedValue = newValue
+            }
+        )
     }
 
     private func floating(_ keyPath: WritableKeyPath<TripDraft, LocalDate>) -> Binding<Date> {
         let day = $draft[dynamicMember: keyPath]
+        let marks = $draft.suggested
         return Binding(
             get: { day.wrappedValue.floatingDate },
-            set: { day.wrappedValue = LocalDate(floating: $0) }
+            set: {
+                day.wrappedValue = LocalDate(floating: $0)
+                marks.wrappedValue.remove(.dates)
+            }
         )
     }
 
@@ -194,6 +506,25 @@ struct TripEditorSheet: View {
         } else {
             // Everyone in the family goes by default.
             draft.travelerIDs = travelers.map(\.id)
+            draft.departureAirports = home.homeAirports
+            if let prefill = app.newTripPrefill {
+                app.newTripPrefill = nil
+                draft.destinationName = prefill.destination
+                draft.destinationLatitude = prefill.latitude
+                draft.destinationLongitude = prefill.longitude
+                draft.timeZoneID = prefill.timeZoneID
+                draft.mode = .fly
+                draft.departureAirports = prefill.departureAirports
+                draft.title = String(localized: "\(prefill.destination) trip")
+                draft.suggested = [.title]
+                if let window = prefill.window {
+                    draft.hasDates = true
+                    draft.start = window.lowerBound
+                    draft.end = window.upperBound
+                    draft.datesAreTentative = true
+                    draft.suggested.insert(.dates)
+                }
+            }
         }
     }
 
@@ -206,12 +537,100 @@ struct TripEditorSheet: View {
     private func save() {
         let target = trip ?? app.repository.newTrip(title: draft.title)
         draft.apply(to: target)
-        if trip == nil, target.status == .planning, !draft.hasDates {
+        if isNew, target.status == .planning, !draft.hasDates {
             target.status = .idea
         }
+        if isNew { addGettingThere(to: target) }
         app.repository.trySave()
-        if trip == nil { app.selectedTripID = target.id }
+        if isNew { app.selectedTripID = target.id }
         dismiss()
+    }
+
+    /// Drive trips get legs from home (and back); MapKit fills in the times after saving.
+    private func addGettingThere(to trip: Trip) {
+        guard draft.mode == .drive, draft.addDriveFromHome else { return }
+        let homeZone = TimeZone.current
+        let homePlace = PlaceRef(name: String(localized: "Home"), address: home.homeAddress,
+                                 latitude: home.homeLatitude, longitude: home.homeLongitude)
+        let destination = PlaceRef(name: draft.destinationName, latitude: draft.destinationLatitude, longitude: draft.destinationLongitude)
+
+        let outbound = app.repository.addTransport(.drive, to: trip)
+        outbound.departPlace = homePlace
+        outbound.arrivePlace = destination
+        outbound.departTimeZoneID = homeZone.identifier
+        outbound.arriveTimeZoneID = draft.timeZoneID
+        if draft.hasDates { outbound.departAt = draft.start.date(atMinutes: draft.driveDepartMinutes, in: homeZone) }
+        if let estimate = driveEstimate {
+            outbound.computedDurationSeconds = estimate.durationSeconds
+            outbound.computedDistanceMeters = estimate.distanceMeters
+            outbound.computedAt = estimate.computedAt
+        }
+
+        if draft.addDriveHome {
+            let back = app.repository.addTransport(.drive, to: trip)
+            back.departPlace = destination
+            back.arrivePlace = homePlace
+            back.departTimeZoneID = draft.timeZoneID
+            back.arriveTimeZoneID = homeZone.identifier
+            if draft.hasDates { back.departAt = max(draft.start, draft.end).date(atMinutes: draft.driveReturnMinutes, in: .resolved(draft.timeZoneID)) }
+            if let estimate = driveEstimate {
+                back.computedDurationSeconds = estimate.durationSeconds
+                back.computedDistanceMeters = estimate.distanceMeters
+                back.computedAt = estimate.computedAt
+            }
+        }
+    }
+}
+
+/// "Describe your trip" — type or dictate (keyboard mic) a trip in plain language.
+private struct DescribeTripBar: View {
+    @Binding var text: String
+    let isParsing: Bool
+    let onSubmit: () -> Void
+
+    var body: some View {
+        Section {
+            HStack(alignment: .top) {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(.tint)
+                    .padding(.top, 2)
+                TextField("“Drive to Big Bear with the kids the weekend of Feb 13 to play in the snow”", text: $text, axis: .vertical)
+                    .lineLimit(1...4)
+                    .submitLabel(.go)
+                    .onSubmit(onSubmit)
+                if isParsing {
+                    ProgressView()
+                } else {
+                    Button("Fill in", systemImage: "arrow.up.circle.fill", action: onSubmit)
+                        .labelStyle(.iconOnly)
+                        .font(.title2)
+                        .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .buttonStyle(.borderless)
+                }
+            }
+        } header: {
+            Text("Describe your trip")
+        } footer: {
+            Text("Type or tap the keyboard's 🎤 to talk. Anything you don't mention is filled in for you and marked Suggested.")
+        }
+    }
+}
+
+/// Marks a value the app filled in, so it's never mistaken for something the user entered.
+struct SuggestedBadge: View {
+    let isShown: Bool
+
+    var body: some View {
+        if isShown {
+            Label("Suggested", systemImage: "sparkles")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.purple)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(.purple.opacity(0.12), in: Capsule())
+                .fixedSize()
+                .accessibilityLabel("Suggested — not entered by you")
+        }
     }
 }
 

@@ -80,3 +80,12 @@ New targets need the user (or Xcode) to save project.xcproj before linking packa
 
 ## Phase 5 — Brainstorm, events, comfort, Claude (not started)
 See spec §10 Phase 5. First task: verify PCC eligibility for a personal build.
+
+## User requests (2026-12-02, later)
+- [x] Committed on branch `feature/v1-core` (87eb72a). ⚠️ `project.xcproj` on disk is still the 12:03 version: it has no widget target, display name, category, encryption or Swift settings, and Xcode hasn't saved them (⌘S in a source file doesn't save the project). Once Xcode writes it, commit it **and** add `"ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon"` and `"ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME": "AccentColor"` to the WeShouldGo target's build-settings (the tool rejects these names). Without them the icon isn't compiled.
+- [x] App icon: `WeShouldGo/Assets.xcassets/AppIcon.appiconset` (light / dark / tinted + macOS sizes), drawn by `Tools/AppIcon/render.swift`.
+- [x] App Store kit: `AppStore/` (README checklist incl. CloudKit production schema deploy, metadata, privacy policy, support), `PrivacyInfo.xcprivacy` for the app and the widget, plist keys (display name, category, non-exempt encryption NO, copyright), `App/AppLinks.swift` (placeholder URLs), Developer section gated by `#if DEBUG`, Settings → About.
+- [x] Natural-language trip bar: `WeShouldGoAI/TripDescriptionParser.swift` (on-device Foundation Models + rules fallback; 5 tests). TripEditorSheet: "Describe your trip" bar, `DraftField` suggestion marks + `SuggestedBadge` (cleared when the user edits), suggestions for title, dates, travelers, mode (drive if < 500 km from home), departure airports, tags, and time zone via MapKit.
+- [x] Drive auto-complete: new drive trips get a Home → destination leg (and optionally the return) with a live MapKit estimate; DriveTimeCoordinator refines it after saving.
+- [x] Nonstop filter: `reference/nonstop-routes.json` (SAN, LAX, SNA, LGB, ONT, BUR, PSP; year-round + seasonal months; verify label), Domain `Rules/NonstopRoutes.swift` (3 tests), `Features/Nonstop/NonstopExplorerView.swift` (multi-airport chips, date window, map, results → prefilled new trip), trip list New menu → "Where Can We Fly Nonstop?" and Filter → "Nonstop From" (trips reachable in their own dates).
+- Voice: uses keyboard dictation (no new permissions). A dedicated mic button would need the Speech framework plus microphone and speech-recognition usage strings, which aren't in spec §9, so ask first.

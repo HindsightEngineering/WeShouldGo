@@ -18,6 +18,8 @@ struct TripListView: View {
     @State private var isPastExpanded = false
     @State private var isShowingStats = false
     @State private var sharedTripToDelete: Trip?
+    @State private var isShowingNonstop = false
+    @State private var nonstopOrigins: Set<String> = []
     @Namespace private var zoom
 
     private var sort: TripSort { TripSort(rawValue: sortRaw) ?? .tripDate }
@@ -28,6 +30,10 @@ struct TripListView: View {
             guard !app.isPendingDeletion(trip.id) else { return false }
             if let statusFilter, trip.status != statusFilter { return false }
             if let tagFilter, !trip.tags.contains(tagFilter) { return false }
+            // Nonstop from the chosen airports during the trip's dates (any month for ideas).
+            if !nonstopOrigins.isEmpty, !NonstopFinder.isReachable(trip, from: nonstopOrigins, table: ReferenceData.nonstopTable, airports: ReferenceData.airports) {
+                return false
+            }
             guard !searchText.isEmpty else { return true }
             return trip.title.localizedStandardContains(searchText)
                 || trip.destinationName.localizedStandardContains(searchText)
@@ -48,6 +54,35 @@ struct TripListView: View {
             .searchable(text: $searchText, prompt: "Title, destination or tag")
             .toolbar { toolbar }
             .sheet(isPresented: $isShowingStats) { TravelStatsView() }
+            .sheet(isPresented: $isShowingNonstop) {
+                NonstopExplorerView { destination, window in
+                    app.newTripPrefill = TripPrefill(
+                        destination: destination.airport.city, latitude: destination.airport.latitude,
+                        longitude: destination.airport.longitude, timeZoneID: destination.airport.timeZoneID,
+                        window: window, departureAirports: destination.origins
+                    )
+                    // Let the explorer dismiss before presenting New Trip.
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(400))
+                        app.isShowingNewTrip = true
+                    }
+                }
+            }
+            .safeAreaInset(edge: .top) {
+                if !nonstopOrigins.isEmpty {
+                    HStack {
+                        Label("Nonstop from \(nonstopOrigins.sorted().joined(separator: ", ")) in each trip's dates", systemImage: "airplane.departure")
+                            .font(.caption)
+                        Spacer()
+                        Button("Clear", systemImage: "xmark.circle.fill") { nonstopOrigins.removeAll() }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 6)
+                    .background(.bar)
+                }
+            }
             .confirmationDialog("Delete for everyone?", isPresented: Binding(get: { sharedTripToDelete != nil }, set: { if !$0 { sharedTripToDelete = nil } }), titleVisibility: .visible) {
                 Button("Delete for Everyone", role: .destructive) {
                     if let trip = sharedTripToDelete { app.delete(trip) }
@@ -150,6 +185,7 @@ struct TripListView: View {
         ToolbarItem(placement: .primaryAction) {
             Menu("New", systemImage: "plus") {
                 Button("New Trip", systemImage: "suitcase") { app.isShowingNewTrip = true }
+                Button("Where Can We Fly Nonstop?", systemImage: "airplane.departure") { isShowingNonstop = true }
             } primaryAction: {
                 app.isShowingNewTrip = true
             }
@@ -175,6 +211,20 @@ struct TripListView: View {
                         ForEach(allTags, id: \.self) { tag in
                             Text(tag).tag(String?.some(tag))
                         }
+                    }
+                }
+                Menu("Nonstop From", systemImage: "airplane.departure") {
+                    ForEach(ReferenceData.nonstopTable.originCodes, id: \.self) { code in
+                        Toggle(code, isOn: Binding(
+                            get: { nonstopOrigins.contains(code) },
+                            set: { isOn in
+                                if isOn { nonstopOrigins.insert(code) } else { nonstopOrigins.remove(code) }
+                            }
+                        ))
+                    }
+                    if !nonstopOrigins.isEmpty {
+                        Divider()
+                        Button("Any Airport", systemImage: "xmark") { nonstopOrigins.removeAll() }
                     }
                 }
             }

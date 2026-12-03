@@ -28,6 +28,13 @@ struct OnboardingView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if step == 0 {
+                    Section {
+                        AppLogo(size: 88)
+                            .frame(maxWidth: .infinity)
+                            .listRowBackground(Color.clear)
+                    }
+                }
                 switch step {
                 case 0: homeStep
                 case 1: travelersStep

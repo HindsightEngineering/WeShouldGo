@@ -582,11 +582,14 @@ struct TripEditorSheet: View {
     }
 }
 
-/// "Describe your trip" — type or dictate (keyboard mic) a trip in plain language.
+/// "Describe your trip" — type, or tap the mic and say it.
 private struct DescribeTripBar: View {
     @Binding var text: String
     let isParsing: Bool
     let onSubmit: () -> Void
+
+    @State private var dictation = SpeechDictation()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Section {
@@ -594,25 +597,61 @@ private struct DescribeTripBar: View {
                 Image(systemName: "sparkles")
                     .foregroundStyle(.tint)
                     .padding(.top, 2)
+                    .accessibilityHidden(true)
                 TextField("“Drive to Big Bear with the kids the weekend of Feb 13 to play in the snow”", text: $text, axis: .vertical)
                     .lineLimit(1...4)
                     .submitLabel(.go)
                     .onSubmit(onSubmit)
+                micButton
                 if isParsing {
                     ProgressView()
                 } else {
                     Button("Fill in", systemImage: "arrow.up.circle.fill", action: onSubmit)
                         .labelStyle(.iconOnly)
                         .font(.title2)
-                        .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty || dictation.isListening)
                         .buttonStyle(.borderless)
                 }
+            }
+            if dictation.isListening {
+                Label("Listening… tap the mic when you're done", systemImage: "waveform")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .symbolEffect(.variableColor.iterative, isActive: !reduceMotion)
+            }
+            if case .unavailable(let message) = dictation.state {
+                Text(message).font(.caption).foregroundStyle(.secondary)
             }
         } header: {
             Text("Describe your trip")
         } footer: {
-            Text("Type or tap the keyboard's 🎤 to talk. Anything you don't mention is filled in for you and marked Suggested.")
+            Text("Type, or tap the mic and say it. Anything you don't mention is filled in for you and marked Suggested.")
         }
+        // Live transcript streams into the field.
+        .onChange(of: dictation.transcript) { _, transcript in
+            if dictation.isListening || !transcript.isEmpty { text = transcript }
+        }
+        // When listening ends with something said, fill in the trip.
+        .onChange(of: dictation.isListening) { wasListening, isListening in
+            if wasListening, !isListening, !text.trimmingCharacters(in: .whitespaces).isEmpty { onSubmit() }
+        }
+        .onDisappear { dictation.stop() }
+        .sensoryFeedback(.start, trigger: dictation.isListening) { _, new in new }
+    }
+
+    private var micButton: some View {
+        Button {
+            Task { await dictation.toggle() }
+        } label: {
+            Image(systemName: dictation.isListening ? "stop.circle.fill" : "mic.circle.fill")
+                .font(.title2)
+                .foregroundStyle(dictation.isListening ? Color.red : Color.accentColor)
+                .symbolEffect(.pulse, isActive: dictation.isListening && !reduceMotion)
+                .frame(minWidth: 44, minHeight: 44)
+        }
+        .buttonStyle(.borderless)
+        .disabled(isParsing)
+        .accessibilityLabel(dictation.isListening ? "Stop listening" : "Describe your trip out loud")
     }
 }
 

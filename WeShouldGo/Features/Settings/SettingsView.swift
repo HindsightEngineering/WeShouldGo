@@ -62,6 +62,9 @@ struct SettingsView: View {
                 #endif
 
                 Section("About") {
+                    AppLogo(size: 56)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
                     LabeledContent("Version", value: "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""))")
                     Link("Privacy Policy", destination: AppLinks.privacyPolicy)
                     Link("Support", destination: AppLinks.support)
